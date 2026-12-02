@@ -105,7 +105,7 @@ extension SMB2Client {
         }
         set {
             try? withThreadSafeContext { context in
-                smb2_set_password(context, newValue)
+                smb2_set_password(context, newValue != "" ? newValue : nil)
             }
         }
     }
@@ -356,6 +356,9 @@ extension SMB2Client {
         var result: Int32 = .init(NTStatus.success.rawValue)
         var isFinished: Bool = false
         var dataHandler: ((UnsafeMutableRawPointer?) -> Void)?
+        /// libsmb2's message for a failure it reported after closing the connection.
+        /// The context is destroyed before the caller could read it there.
+        var closedConnectionError: String?
         var status: NTStatus {
             NTStatus(rawValue: result)
         }
@@ -388,13 +391,33 @@ extension SMB2Client {
                 continue
             }
 
-            try service(revents: Int32(pfd.revents))
+            do {
+                try service(revents: Int32(pfd.revents))
+            } catch where cb.closedConnectionError != nil {
+                // The request already failed; the read on the closed socket after it
+                // only adds EBADF.
+                return
+            }
         }
     }
 
     static let generic_handler: smb2_command_cb = { smb2, status, command_data, cbdata in
         do {
-            guard try smb2.unwrap().pointee.fd >= 0 else { return }
+            guard try smb2.unwrap().pointee.fd >= 0 else {
+                // libsmb2 closes the socket before it reports a failed connect (socket,
+                // negotiate, session setup, tree connect), so keep that failure. Requests
+                // dropped by smb2_destroy_context arrive as SHUTDOWN (-1) or a positive
+                // status and stay ignored, as before.
+                guard status < 0, status != Int32(bitPattern: SMB2_STATUS_SHUTDOWN) else { return }
+                let cbdata = try cbdata.unwrap().bindMemory(to: CBData.self, capacity: 1).pointee
+                cbdata.result = status
+                // libsmb2's "… failed with (0x…) %s. %s" leaves a trailing space when its
+                // second part is empty.
+                cbdata.closedConnectionError = String(cString: smb2_get_error(smb2))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                cbdata.isFinished = true
+                return
+            }
             let cbdata = try cbdata.unwrap().bindMemory(to: CBData.self, capacity: 1).pointee
             if NTStatus(rawValue: status) != .success {
                 cbdata.result = status
@@ -440,7 +463,7 @@ extension SMB2Client {
             }
             let cbResult = cb.result
 
-            try POSIXError.throwIfError(cbResult, description: error)
+            try POSIXError.throwIfError(cbResult, description: cb.closedConnectionError ?? error)
             if let error = dataHandlerError { throw error }
             return try (cbResult, resultData.unwrap())
         }
